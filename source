@@ -1,0 +1,580 @@
+# (same script as before, but fixed $sam: parsing by using ${sam}: everywhere needed)
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+$SearchPrefixes = @('phma','phmalap','phitlap')
+$MaxResultsPerType = 50
+$DebounceMs = 350
+
+function Ensure-ADModule {
+    if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) {
+        [System.Windows.Forms.MessageBox]::Show(
+            "ActiveDirectory PowerShell module not found. Install RSAT (Active Directory module) first.",
+            "Missing dependency",'OK','Error'
+        ) | Out-Null
+        throw "ActiveDirectory module missing"
+    }
+    Import-Module ActiveDirectory -ErrorAction Stop
+}
+Ensure-ADModule
+
+function Write-Log([string]$msg) {
+    $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+    $outputBox.AppendText("[$ts] $msg`r`n")
+}
+
+function Should-Query([string]$text) {
+    if ([string]::IsNullOrWhiteSpace($text)) { return $false }
+    $t = $text.Trim().ToLower()
+    foreach ($p in $SearchPrefixes) { if ($t.StartsWith($p)) { return $true } }
+    return $false
+}
+
+function Get-SearchBaseFromUI {
+    if ($comboScope.SelectedItem -and $comboScope.SelectedItem.ToString().StartsWith("OU: ")) {
+        return $comboScope.SelectedItem.ToString().Substring(4)
+    }
+    return $null
+}
+
+function Refresh-ScopeDropdown {
+    $comboScope.Items.Clear() | Out-Null
+    [void]$comboScope.Items.Add("Entire directory")
+    try {
+        $ous = Get-ADOrganizationalUnit -Filter * -ErrorAction Stop | Sort-Object -Property Name
+        foreach ($ou in $ous) { [void]$comboScope.Items.Add("OU: " + $ou.DistinguishedName) }
+        $comboScope.SelectedIndex = 0
+    } catch {
+        $comboScope.SelectedIndex = 0
+    }
+}
+
+function Clear-Details {
+    $lblSelectedTypeValue.Text = "-"
+    $txtUserLogon.Text = ""
+    $txtUserMemberOf.Text = ""
+    $txtUserCanonical.Text = ""
+    $txtComputerOS.Text = ""
+    $txtComputerMemberOf.Text = ""
+    $txtComputerCanonical.Text = ""
+
+    $btnUnlock.BackColor = [System.Drawing.SystemColors]::Control
+    $btnResetPass.BackColor = [System.Drawing.SystemColors]::Control
+    $btnEnableDisable.BackColor = [System.Drawing.SystemColors]::Control
+    $btnEnableDisable.Text = "Enable / Disable"
+
+    $btnCompToggle.BackColor = [System.Drawing.SystemColors]::Control
+    $btnCompToggle.Text = "Disable / Enable"
+}
+
+function Update-PanelVisibility {
+    $panelUserActions.Visible = $chkUsers.Checked
+    $panelComputerActions.Visible = $chkComputers.Checked
+}
+
+function Set-ComboItems([string[]]$items) {
+    $comboName.BeginUpdate()
+    $comboName.Items.Clear() | Out-Null
+    foreach ($i in $items) { [void]$comboName.Items.Add($i) }
+    $comboName.EndUpdate()
+    if ($items.Count -gt 0) { $comboName.DroppedDown = $true }
+}
+
+function Search-AD([string]$text) {
+    if (-not (Should-Query $text)) { return @() }
+
+    $sb = Get-SearchBaseFromUI
+    $items = New-Object System.Collections.Generic.List[string]
+    $t = $text.Trim()
+
+    if ($chkUsers.Checked) {
+        try {
+            $ldap = "(|(sAMAccountName=$t*)(name=$t*)(userPrincipalName=$t*))"
+            $users = if ($sb) { Get-ADUser -SearchBase $sb -LDAPFilter $ldap -ResultSetSize $MaxResultsPerType }
+                     else     { Get-ADUser -LDAPFilter $ldap -ResultSetSize $MaxResultsPerType }
+            foreach ($u in $users) { $items.Add(("user:{0}" -f $u.SamAccountName)) }
+        } catch { Write-Log ("User search error: {0}" -f $_.Exception.Message) }
+    }
+
+    if ($chkComputers.Checked) {
+        try {
+            $ldap = "(|(name=$t*)(dNSHostName=$t*))"
+            $comps = if ($sb) { Get-ADComputer -SearchBase $sb -LDAPFilter $ldap -ResultSetSize $MaxResultsPerType }
+                     else     { Get-ADComputer -LDAPFilter $ldap -ResultSetSize $MaxResultsPerType }
+            foreach ($c in $comps) { $items.Add(("computer:{0}" -f $c.Name)) }
+        } catch { Write-Log ("Computer search error: {0}" -f $_.Exception.Message) }
+    }
+
+    if ($chkGroups.Checked) {
+        try {
+            $ldap = "(|(name=$t*)(cn=$t*)(sAMAccountName=$t*))"
+            $groups = if ($sb) { Get-ADGroup -SearchBase $sb -LDAPFilter $ldap -ResultSetSize $MaxResultsPerType }
+                      else     { Get-ADGroup -LDAPFilter $ldap -ResultSetSize $MaxResultsPerType }
+            foreach ($g in $groups) {
+                if ($g.SamAccountName) { $items.Add(("group:{0}" -f $g.SamAccountName)) }
+                else { $items.Add(("group:{0}" -f $g.Name)) }
+            }
+        } catch { Write-Log ("Group search error: {0}" -f $_.Exception.Message) }
+    }
+
+    return $items.ToArray()
+}
+
+function Get-SelectedTypedIdentity {
+    $selText = $comboName.Text
+    if ([string]::IsNullOrWhiteSpace($selText)) { return $null }
+
+    if ($selText -match '^(user|computer|group):(.+)$') {
+        return [PSCustomObject]@{ Type=$Matches[1]; Identity=$Matches[2] }
+    }
+
+    if ($chkUsers.Checked) { return [PSCustomObject]@{ Type='user'; Identity=$selText } }
+    if ($chkComputers.Checked) { return [PSCustomObject]@{ Type='computer'; Identity=$selText } }
+    if ($chkGroups.Checked) { return [PSCustomObject]@{ Type='group'; Identity=$selText } }
+    return $null
+}
+
+function Load-UserDetails([string]$sam) {
+    Clear-Details
+    try {
+        $u = Get-ADUser -Identity $sam -Properties LockedOut,PasswordExpired,Enabled,MemberOf,CanonicalName,DistinguishedName
+        $lblSelectedTypeValue.Text = "User"
+        $txtUserLogon.Text = $u.SamAccountName
+        $txtUserCanonical.Text = $(if ($u.CanonicalName) { $u.CanonicalName } else { $u.DistinguishedName })
+        $txtUserMemberOf.Text = ($u.MemberOf -join "`r`n")
+
+        if ($u.LockedOut) { $btnUnlock.BackColor = [System.Drawing.Color]::IndianRed }
+        if ($u.PasswordExpired) { $btnResetPass.BackColor = [System.Drawing.Color]::IndianRed }
+
+        if ($u.Enabled) {
+            $btnEnableDisable.Text = "Disable"
+        } else {
+            $btnEnableDisable.Text = "Disabled (Enable?)"
+            $btnEnableDisable.BackColor = [System.Drawing.Color]::IndianRed
+        }
+
+        $btnMove.Tag = $u.DistinguishedName
+        Write-Log ("Loaded user: {0}" -f $sam)
+    } catch {
+        Write-Log ("Failed to load user '{0}': {1}" -f $sam, $_.Exception.Message)
+        [System.Windows.Forms.MessageBox]::Show("Failed to load user '$sam'.`r`n$($_.Exception.Message)","Error",'OK','Error') | Out-Null
+    }
+}
+
+function Load-ComputerDetails([string]$name) {
+    Clear-Details
+    try {
+        $c = Get-ADComputer -Identity $name -Properties OperatingSystem,MemberOf,CanonicalName,DistinguishedName,Enabled
+        $lblSelectedTypeValue.Text = "Computer"
+        $txtComputerOS.Text = $c.OperatingSystem
+        $txtComputerCanonical.Text = $(if ($c.CanonicalName) { $c.CanonicalName } else { $c.DistinguishedName })
+        $txtComputerMemberOf.Text = ($c.MemberOf -join "`r`n")
+
+        if ($c.Enabled) {
+            $btnCompToggle.Text = "Disable"
+        } else {
+            $btnCompToggle.Text = "Disabled (Enable?)"
+            $btnCompToggle.BackColor = [System.Drawing.Color]::IndianRed
+        }
+
+        $btnCompReset.Tag = $c.DistinguishedName
+        $btnCompToggle.Tag = $c.DistinguishedName
+        $btnCompDelete.Tag = $c.DistinguishedName
+
+        Write-Log ("Loaded computer: {0}" -f $name)
+    } catch {
+        Write-Log ("Failed to load computer '{0}': {1}" -f $name, $_.Exception.Message)
+        [System.Windows.Forms.MessageBox]::Show("Failed to load computer '$name'.`r`n$($_.Exception.Message)","Error",'OK','Error') | Out-Null
+    }
+}
+
+function Show-ResetPasswordDialog([string]$sam) {
+    $formRP = New-Object System.Windows.Forms.Form
+    $formRP.Text = "Reset Password - $sam"
+    $formRP.Size = New-Object System.Drawing.Size(420,250)
+    $formRP.StartPosition = "CenterParent"
+    $formRP.FormBorderStyle = 'FixedDialog'
+    $formRP.MaximizeBox = $false
+    $formRP.MinimizeBox = $false
+    $formRP.TopMost = $true
+
+    $lblNew = New-Object System.Windows.Forms.Label
+    $lblNew.Text = "New password:"
+    $lblNew.Location = '20,20'; $lblNew.Size = '120,20'
+
+    $lblConfirm = New-Object System.Windows.Forms.Label
+    $lblConfirm.Text = "Confirm password:"
+    $lblConfirm.Location = '20,60'; $lblConfirm.Size = '120,20'
+
+    $txtNew = New-Object System.Windows.Forms.TextBox
+    $txtNew.Location = '160,20'; $txtNew.Size = '220,20'
+    $txtNew.UseSystemPasswordChar = $true
+
+    $txtConfirm = New-Object System.Windows.Forms.TextBox
+    $txtConfirm.Location = '160,60'; $txtConfirm.Size = '220,20'
+    $txtConfirm.UseSystemPasswordChar = $true
+
+    $chkUnlock = New-Object System.Windows.Forms.CheckBox
+    $chkUnlock.Text = "Unlock the user's account"
+    $chkUnlock.Location = '20,100'; $chkUnlock.Size = '360,20'
+    $chkUnlock.Checked = $true
+
+    $chkMustChange = New-Object System.Windows.Forms.CheckBox
+    $chkMustChange.Text = "User must change password at next logon"
+    $chkMustChange.Location = '20,125'; $chkMustChange.Size = '360,20'
+    $chkMustChange.Checked = $true
+
+    $btnOK = New-Object System.Windows.Forms.Button
+    $btnOK.Text = "OK"; $btnOK.Location = '120,170'; $btnOK.Size = '80,30'
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Text = "Cancel"; $btnCancel.Location = '220,170'; $btnCancel.Size = '80,30'
+    $btnCancel.Add_Click({ $formRP.Close() })
+
+    $btnOK.Add_Click({
+        if ([string]::IsNullOrEmpty($txtNew.Text)) {
+            [System.Windows.Forms.MessageBox]::Show("Password cannot be empty.","Validation",'OK','Warning') | Out-Null
+            return
+        }
+        if ($txtNew.Text -ne $txtConfirm.Text) {
+            [System.Windows.Forms.MessageBox]::Show("Passwords do not match!","Validation",'OK','Warning') | Out-Null
+            return
+        }
+
+        try {
+            Set-ADAccountPassword -Identity $sam -Reset -NewPassword (ConvertTo-SecureString $txtNew.Text -AsPlainText -Force) -ErrorAction Stop
+            if ($chkUnlock.Checked) { Unlock-ADAccount -Identity $sam -ErrorAction SilentlyContinue }
+            if ($chkMustChange.Checked) { Set-ADUser -Identity $sam -ChangePasswordAtLogon $true -ErrorAction SilentlyContinue }
+
+            Write-Log ("Password reset for user: {0}" -f $sam)
+            [System.Windows.Forms.MessageBox]::Show("Password reset successfully for $sam.","Success",'OK','Information') | Out-Null
+            $formRP.Close()
+            Load-UserDetails $sam
+        } catch {
+            Write-Log ("Password reset failed for {0}: {1}" -f $sam, $_.Exception.Message)
+            [System.Windows.Forms.MessageBox]::Show("Password reset failed.`r`n$($_.Exception.Message)","Error",'OK','Error') | Out-Null
+        }
+    })
+
+    $formRP.Controls.AddRange(@($lblNew,$lblConfirm,$txtNew,$txtConfirm,$chkUnlock,$chkMustChange,$btnOK,$btnCancel))
+    [void]$formRP.ShowDialog()
+}
+
+function Show-OUPickerDialog([string]$title, [string]$currentObjectDN) {
+    $formOU = New-Object System.Windows.Forms.Form
+    $formOU.Text = $title
+    $formOU.Size = New-Object System.Drawing.Size(520,520)
+    $formOU.StartPosition = "CenterParent"
+    $formOU.FormBorderStyle = 'FixedDialog'
+    $formOU.TopMost = $true
+
+    $tree = New-Object System.Windows.Forms.TreeView
+    $tree.Location = '10,10'
+    $tree.Size = New-Object System.Drawing.Size(480,420)
+
+    $btnOK = New-Object System.Windows.Forms.Button
+    $btnOK.Text = "Select"
+    $btnOK.Location = '150,440'
+    $btnOK.Size = '90,30'
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Text = "Cancel"
+    $btnCancel.Location = '260,440'
+    $btnCancel.Size = '90,30'
+    $btnCancel.Add_Click({ $formOU.Tag = $null; $formOU.Close() })
+
+    try {
+        $domainDN = (Get-ADDomain -ErrorAction Stop).DistinguishedName
+        $root = New-Object System.Windows.Forms.TreeNode ("Domain: {0}" -f $domainDN)
+        $root.Tag = $domainDN
+        [void]$tree.Nodes.Add($root)
+
+        $ous = Get-ADOrganizationalUnit -Filter * -Properties DistinguishedName -ErrorAction Stop | Sort-Object DistinguishedName
+        $nodeMap = @{}
+        $nodeMap[$domainDN] = $root
+
+        foreach ($ou in $ous) {
+            $dn = $ou.DistinguishedName
+            $parent = ($dn -replace '^OU=[^,]+,', '')
+            $parentNode = $root
+            if ($nodeMap.ContainsKey($parent)) { $parentNode = $nodeMap[$parent] }
+
+            $name = (($dn -split ',')[0]) -replace '^OU=', ''
+            $n = New-Object System.Windows.Forms.TreeNode $name
+            $n.Tag = $dn
+            [void]$parentNode.Nodes.Add($n)
+            $nodeMap[$dn] = $n
+        }
+
+        [void]$root.Expand()
+
+        if ($currentObjectDN) {
+            $currentParent = ($currentObjectDN -replace '^[^,]+,', '')
+            if ($nodeMap.ContainsKey($currentParent)) {
+                $tree.SelectedNode = $nodeMap[$currentParent]
+                $tree.SelectedNode.EnsureVisible()
+            }
+        }
+    } catch {
+        Write-Log ("OU picker load failed: {0}" -f $_.Exception.Message)
+        [System.Windows.Forms.MessageBox]::Show("Failed to load OU tree.`r`n$($_.Exception.Message)","Error",'OK','Error') | Out-Null
+    }
+
+    $btnOK.Add_Click({
+        if (-not $tree.SelectedNode) {
+            [System.Windows.Forms.MessageBox]::Show("Select a target OU.","Validation",'OK','Warning') | Out-Null
+            return
+        }
+        $formOU.Tag = $tree.SelectedNode.Tag
+        $formOU.Close()
+    })
+
+    $formOU.Controls.AddRange(@($tree,$btnOK,$btnCancel))
+    [void]$formOU.ShowDialog()
+    return $formOU.Tag
+}
+
+# ----------------------------
+# UI creation (same as earlier)
+# ----------------------------
+$form = New-Object System.Windows.Forms.Form
+$form.Text = "ADUC-Lite (Helpdesk)"
+$form.Size = New-Object System.Drawing.Size(820,650)
+$form.StartPosition = "CenterScreen"
+
+$labelInput = New-Object System.Windows.Forms.Label
+$labelInput.Text = "Name (user/computer/group):"
+$labelInput.Location = '20,20'
+$labelInput.Size = '180,20'
+
+$comboName = New-Object System.Windows.Forms.ComboBox
+$comboName.Location = '210,18'
+$comboName.Size = '320,24'
+$comboName.DropDownStyle = 'DropDown'
+$comboName.Add_KeyDown({ param($sender,$e) if ($e.Control -and $e.KeyCode -eq 'A') { $sender.SelectAll(); $e.Handled = $true } })
+
+$labelType = New-Object System.Windows.Forms.Label
+$labelType.Text = "Type:"
+$labelType.Location = '550,20'
+$labelType.Size = '40,20'
+
+$chkUsers = New-Object System.Windows.Forms.CheckBox
+$chkUsers.Text = "Users"; $chkUsers.Location = '600,18'; $chkUsers.Size = '70,20'; $chkUsers.Checked = $true
+
+$chkComputers = New-Object System.Windows.Forms.CheckBox
+$chkComputers.Text = "Computers"; $chkComputers.Location = '680,18'; $chkComputers.Size = '90,20'
+
+$chkGroups = New-Object System.Windows.Forms.CheckBox
+$chkGroups.Text = "Groups"; $chkGroups.Location = '770,18'; $chkGroups.Size = '70,20'
+
+$labelScope = New-Object System.Windows.Forms.Label
+$labelScope.Text = "In:"; $labelScope.Location = '20,55'; $labelScope.Size = '25,20'
+
+$comboScope = New-Object System.Windows.Forms.ComboBox
+$comboScope.Location = '50,52'; $comboScope.Size = '760,24'; $comboScope.DropDownStyle = 'DropDownList'
+Refresh-ScopeDropdown
+
+$grpDetails = New-Object System.Windows.Forms.GroupBox
+$grpDetails.Text = "Details"; $grpDetails.Location = '20,90'; $grpDetails.Size = New-Object System.Drawing.Size(790,200)
+
+$lblSelectedType = New-Object System.Windows.Forms.Label
+$lblSelectedType.Text = "Selected:"; $lblSelectedType.Location = '15,25'; $lblSelectedType.Size = '70,20'
+$lblSelectedTypeValue = New-Object System.Windows.Forms.Label
+$lblSelectedTypeValue.Text = "-"; $lblSelectedTypeValue.Location = '90,25'; $lblSelectedTypeValue.Size = '200,20'
+
+$lblUserLogon = New-Object System.Windows.Forms.Label
+$lblUserLogon.Text = "Logon:"; $lblUserLogon.Location = '15,55'; $lblUserLogon.Size = '70,20'
+$txtUserLogon = New-Object System.Windows.Forms.TextBox
+$txtUserLogon.Location = '90,52'; $txtUserLogon.Size = '300,22'; $txtUserLogon.ReadOnly = $true
+
+$lblUserCanonical = New-Object System.Windows.Forms.Label
+$lblUserCanonical.Text = "Canonical:"; $lblUserCanonical.Location = '15,85'; $lblUserCanonical.Size = '70,20'
+$txtUserCanonical = New-Object System.Windows.Forms.TextBox
+$txtUserCanonical.Location = '90,82'; $txtUserCanonical.Size = '680,22'; $txtUserCanonical.ReadOnly = $true
+
+$lblUserMemberOf = New-Object System.Windows.Forms.Label
+$lblUserMemberOf.Text = "Member Of:"; $lblUserMemberOf.Location = '15,115'; $lblUserMemberOf.Size = '80,20'
+$txtUserMemberOf = New-Object System.Windows.Forms.TextBox
+$txtUserMemberOf.Location = '90,112'; $txtUserMemberOf.Size = '300,75'
+$txtUserMemberOf.Multiline = $true; $txtUserMemberOf.ScrollBars = 'Vertical'; $txtUserMemberOf.ReadOnly = $true
+
+$lblComputerOS = New-Object System.Windows.Forms.Label
+$lblComputerOS.Text = "OS:"; $lblComputerOS.Location = '410,55'; $lblComputerOS.Size = '30,20'
+$txtComputerOS = New-Object System.Windows.Forms.TextBox
+$txtComputerOS.Location = '450,52'; $txtComputerOS.Size = '320,22'; $txtComputerOS.ReadOnly = $true
+
+$lblComputerCanonical = New-Object System.Windows.Forms.Label
+$lblComputerCanonical.Text = "Canonical:"; $lblComputerCanonical.Location = '410,85'; $lblComputerCanonical.Size = '70,20'
+$txtComputerCanonical = New-Object System.Windows.Forms.TextBox
+$txtComputerCanonical.Location = '480,82'; $txtComputerCanonical.Size = '290,22'; $txtComputerCanonical.ReadOnly = $true
+
+$lblComputerMemberOf = New-Object System.Windows.Forms.Label
+$lblComputerMemberOf.Text = "Member Of:"; $lblComputerMemberOf.Location = '410,115'; $lblComputerMemberOf.Size = '80,20'
+$txtComputerMemberOf = New-Object System.Windows.Forms.TextBox
+$txtComputerMemberOf.Location = '480,112'; $txtComputerMemberOf.Size = '290,75'
+$txtComputerMemberOf.Multiline = $true; $txtComputerMemberOf.ScrollBars = 'Vertical'; $txtComputerMemberOf.ReadOnly = $true
+
+$grpDetails.Controls.AddRange(@(
+    $lblSelectedType,$lblSelectedTypeValue,
+    $lblUserLogon,$txtUserLogon,
+    $lblUserCanonical,$txtUserCanonical,
+    $lblUserMemberOf,$txtUserMemberOf,
+    $lblComputerOS,$txtComputerOS,
+    $lblComputerCanonical,$txtComputerCanonical,
+    $lblComputerMemberOf,$txtComputerMemberOf
+))
+
+$panelUserActions = New-Object System.Windows.Forms.GroupBox
+$panelUserActions.Text = "User Actions"; $panelUserActions.Location = '20,305'; $panelUserActions.Size = New-Object System.Drawing.Size(790,95)
+
+$btnUnlock = New-Object System.Windows.Forms.Button
+$btnUnlock.Text = "Unlock"; $btnUnlock.Location = '15,30'; $btnUnlock.Size = '120,40'
+$btnResetPass = New-Object System.Windows.Forms.Button
+$btnResetPass.Text = "Reset Password"; $btnResetPass.Location = '145,30'; $btnResetPass.Size = '140,40'
+$btnEnableDisable = New-Object System.Windows.Forms.Button
+$btnEnableDisable.Text = "Enable / Disable"; $btnEnableDisable.Location = '295,30'; $btnEnableDisable.Size = '160,40'
+$btnMove = New-Object System.Windows.Forms.Button
+$btnMove.Text = "Move OU"; $btnMove.Location = '465,30'; $btnMove.Size = '120,40'
+$panelUserActions.Controls.AddRange(@($btnUnlock,$btnResetPass,$btnEnableDisable,$btnMove))
+
+$panelComputerActions = New-Object System.Windows.Forms.GroupBox
+$panelComputerActions.Text = "Computer Actions"; $panelComputerActions.Location = '20,410'; $panelComputerActions.Size = New-Object System.Drawing.Size(790,95)
+
+$btnCompReset = New-Object System.Windows.Forms.Button
+$btnCompReset.Text = "Reset (Trust)"; $btnCompReset.Location = '15,30'; $btnCompReset.Size = '140,40'
+$btnCompToggle = New-Object System.Windows.Forms.Button
+$btnCompToggle.Text = "Disable / Enable"; $btnCompToggle.Location = '165,30'; $btnCompToggle.Size = '160,40'
+$btnCompDelete = New-Object System.Windows.Forms.Button
+$btnCompDelete.Text = "Delete"; $btnCompDelete.Location = '335,30'; $btnCompDelete.Size = '120,40'
+$panelComputerActions.Controls.AddRange(@($btnCompReset,$btnCompToggle,$btnCompDelete))
+
+$outputBox = New-Object System.Windows.Forms.TextBox
+$outputBox.Location = New-Object System.Drawing.Point(20,515)
+$outputBox.Size = New-Object System.Drawing.Size(790,95)
+$outputBox.Multiline = $true
+$outputBox.ScrollBars = "Vertical"
+$outputBox.ReadOnly = $true
+
+# Visibility events
+$chkUsers.Add_CheckedChanged({ Update-PanelVisibility })
+$chkComputers.Add_CheckedChanged({ Update-PanelVisibility })
+$chkGroups.Add_CheckedChanged({ Update-PanelVisibility })
+Update-PanelVisibility
+
+# Debounce timer + search
+$searchTimer = New-Object System.Windows.Forms.Timer
+$searchTimer.Interval = $DebounceMs
+$searchTimer.Add_Tick({
+    $searchTimer.Stop()
+    $text = $comboName.Text.Trim()
+    if (-not (Should-Query $text)) { $comboName.Items.Clear() | Out-Null; return }
+    $results = Search-AD $text
+    Set-ComboItems $results
+})
+$comboName.Add_TextChanged({ $searchTimer.Stop(); $searchTimer.Start() })
+
+# Selection + Enter
+$comboName.Add_SelectionChangeCommitted({
+    $sel = Get-SelectedTypedIdentity
+    if (-not $sel) { return }
+    if ($sel.Type -eq 'user') { Load-UserDetails $sel.Identity }
+    elseif ($sel.Type -eq 'computer') { Load-ComputerDetails $sel.Identity }
+    else { Clear-Details; $lblSelectedTypeValue.Text = "Group"; Write-Log ("Selected group (no actions): {0}" -f $sel.Identity) }
+})
+$comboName.Add_KeyDown({
+    param($sender,$e)
+    if ($e.KeyCode -eq 'Enter') {
+        $sel = Get-SelectedTypedIdentity
+        if ($sel) {
+            if ($sel.Type -eq 'user') { Load-UserDetails $sel.Identity }
+            elseif ($sel.Type -eq 'computer') { Load-ComputerDetails $sel.Identity }
+            else { Clear-Details; $lblSelectedTypeValue.Text = "Group"; Write-Log ("Selected group (no actions): {0}" -f $sel.Identity) }
+        }
+        $e.Handled = $true
+    }
+})
+
+# User actions
+$btnUnlock.Add_Click({
+    $sel = Get-SelectedTypedIdentity
+    if (-not $sel -or $sel.Type -ne 'user') { [System.Windows.Forms.MessageBox]::Show("Select a user first."); return }
+    try { Unlock-ADAccount -Identity $sel.Identity -ErrorAction Stop; Write-Log ("Unlocked user: {0}" -f $sel.Identity); Load-UserDetails $sel.Identity }
+    catch { Write-Log ("Unlock failed: {0}" -f $_.Exception.Message); [System.Windows.Forms.MessageBox]::Show("Unlock failed.`r`n$($_.Exception.Message)","Error",'OK','Error') | Out-Null }
+})
+$btnResetPass.Add_Click({
+    $sel = Get-SelectedTypedIdentity
+    if (-not $sel -or $sel.Type -ne 'user') { [System.Windows.Forms.MessageBox]::Show("Select a user first."); return }
+    Show-ResetPasswordDialog $sel.Identity
+})
+$btnEnableDisable.Add_Click({
+    $sel = Get-SelectedTypedIdentity
+    if (-not $sel -or $sel.Type -ne 'user') { [System.Windows.Forms.MessageBox]::Show("Select a user first."); return }
+    try {
+        $u = Get-ADUser -Identity $sel.Identity -Properties Enabled -ErrorAction Stop
+        if ($u.Enabled) { Disable-ADAccount -Identity $sel.Identity -ErrorAction Stop; Write-Log ("Disabled user: {0}" -f $sel.Identity) }
+        else { Enable-ADAccount -Identity $sel.Identity -ErrorAction Stop; Write-Log ("Enabled user: {0}" -f $sel.Identity) }
+        Load-UserDetails $sel.Identity
+    } catch {
+        Write-Log ("Enable/Disable failed: {0}" -f $_.Exception.Message)
+        [System.Windows.Forms.MessageBox]::Show("Enable/Disable failed.`r`n$($_.Exception.Message)","Error",'OK','Error') | Out-Null
+    }
+})
+$btnMove.Add_Click({
+    $sel = Get-SelectedTypedIdentity
+    if (-not $sel -or $sel.Type -ne 'user') { [System.Windows.Forms.MessageBox]::Show("Select a user first."); return }
+    $currentDN = $btnMove.Tag
+    if (-not $currentDN) { try { $currentDN = (Get-ADUser -Identity $sel.Identity -Properties DistinguishedName).DistinguishedName } catch {} }
+    $targetOUdn = Show-OUPickerDialog -title ("Move User: {0}" -f $sel.Identity) -currentObjectDN $currentDN
+    if (-not $targetOUdn) { return }
+    try { Move-ADObject -Identity $currentDN -TargetPath $targetOUdn -ErrorAction Stop; Write-Log ("Moved user {0} to {1}" -f $sel.Identity,$targetOUdn); Load-UserDetails $sel.Identity }
+    catch { Write-Log ("Move OU failed: {0}" -f $_.Exception.Message); [System.Windows.Forms.MessageBox]::Show("Move failed.`r`n$($_.Exception.Message)","Error",'OK','Error') | Out-Null }
+})
+
+# Computer actions
+$btnCompReset.Add_Click({
+    $sel = Get-SelectedTypedIdentity
+    if (-not $sel -or $sel.Type -ne 'computer') { [System.Windows.Forms.MessageBox]::Show("Select a computer first."); return }
+    $confirm = [System.Windows.Forms.MessageBox]::Show(("Reset computer account (trust) for {0}?" -f $sel.Identity),"Confirm",'YesNo','Warning')
+    if ($confirm -ne 'Yes') { return }
+    try { Reset-ADComputer -Identity $sel.Identity -ErrorAction Stop; Write-Log ("Reset computer: {0}" -f $sel.Identity); Load-ComputerDetails $sel.Identity }
+    catch { Write-Log ("Reset failed: {0}" -f $_.Exception.Message); [System.Windows.Forms.MessageBox]::Show("Reset failed.`r`n$($_.Exception.Message)","Error",'OK','Error') | Out-Null }
+})
+$btnCompToggle.Add_Click({
+    $sel = Get-SelectedTypedIdentity
+    if (-not $sel -or $sel.Type -ne 'computer') { [System.Windows.Forms.MessageBox]::Show("Select a computer first."); return }
+    try {
+        $c = Get-ADComputer -Identity $sel.Identity -Properties Enabled -ErrorAction Stop
+        if ($c.Enabled) { Disable-ADAccount -Identity $sel.Identity -ErrorAction Stop; Write-Log ("Disabled computer: {0}" -f $sel.Identity) }
+        else { Enable-ADAccount -Identity $sel.Identity -ErrorAction Stop; Write-Log ("Enabled computer: {0}" -f $sel.Identity) }
+        Load-ComputerDetails $sel.Identity
+    } catch {
+        Write-Log ("Disable/Enable failed: {0}" -f $_.Exception.Message)
+        [System.Windows.Forms.MessageBox]::Show("Disable/Enable failed.`r`n$($_.Exception.Message)","Error",'OK','Error') | Out-Null
+    }
+})
+$btnCompDelete.Add_Click({
+    $sel = Get-SelectedTypedIdentity
+    if (-not $sel -or $sel.Type -ne 'computer') { [System.Windows.Forms.MessageBox]::Show("Select a computer first."); return }
+    $confirm = [System.Windows.Forms.MessageBox]::Show(("DELETE computer object {0}?`r`nThis cannot be undone." -f $sel.Identity),"Confirm Delete",'YesNo','Error')
+    if ($confirm -ne 'Yes') { return }
+    try { Remove-ADComputer -Identity $sel.Identity -Confirm:$false -ErrorAction Stop; Write-Log ("Deleted computer: {0}" -f $sel.Identity); Clear-Details; $comboName.Text = "" }
+    catch { Write-Log ("Delete failed: {0}" -f $_.Exception.Message); [System.Windows.Forms.MessageBox]::Show("Delete failed.`r`n$($_.Exception.Message)","Error",'OK','Error') | Out-Null }
+})
+
+$form.Add_Shown({
+    Write-Log ("Ready. Search triggers only when name starts with: {0}" -f ($SearchPrefixes -join ', '))
+    Write-Log "All actions go directly to Active Directory (same source of truth as ADUC)."
+})
+
+$form.Controls.AddRange(@(
+    $labelInput,$comboName,
+    $labelType,$chkUsers,$chkComputers,$chkGroups,
+    $labelScope,$comboScope,
+    $grpDetails,
+    $panelUserActions,
+    $panelComputerActions,
+    $outputBox
+))
+
+[void]$form.ShowDialog()
